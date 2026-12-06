@@ -55,18 +55,30 @@ func _embedded_key() -> String:
 
 
 ## Сохраняет ключ, введённый в игре, в user://secrets.cfg (на телефоне это личная папка приложения).
-func save_key(key: String) -> void:
-	api_key = key.strip_edges()
+func save_key(key: String) -> Error:
 	var cfg := ConfigFile.new()
-	cfg.load("user://secrets.cfg")
-	cfg.set_value("openrouter", "api_key", api_key)
-	cfg.save("user://secrets.cfg")
+	var err := cfg.load("user://secrets.cfg")
+	if err != OK and err != ERR_FILE_NOT_FOUND:
+		return err
+	cfg.set_value("openrouter", "api_key", key)
+	err = cfg.save("user://secrets.cfg")
+	if err == OK:
+		api_key = key
+	return err
+
+
+func check_key(key: String) -> Dictionary:
+	return await _request_chat(key, [{"role": "user", "content": "Ответь одним словом: привет."}], 0.0, 64, 0, MODEL, 20.0)
 
 
 ## Отправляет сообщения и возвращает {"ok": bool, "text": String, "error": String}.
 ## Использование: var res = await LLM.chat([{"role": "user", "content": "Привет"}])
 func chat(messages: Array, temperature := 0.8, max_tokens := 400, retries := 3, model := MODEL) -> Dictionary:
-	if api_key.is_empty():
+	return await _request_chat(api_key, messages, temperature, max_tokens, retries, model, 45.0)
+
+
+func _request_chat(key: String, messages: Array, temperature: float, max_tokens: int, retries: int, model: String, timeout: float) -> Dictionary:
+	if key.is_empty():
 		return {"ok": false, "text": "", "error": "Нет API-ключа OpenRouter"}
 
 	var body := JSON.stringify({
@@ -76,13 +88,13 @@ func chat(messages: Array, temperature := 0.8, max_tokens := 400, retries := 3, 
 		"max_tokens": max_tokens,
 	})
 	var headers := PackedStringArray([
-		"Authorization: Bearer " + api_key,
+		"Authorization: Bearer " + key,
 		"Content-Type: application/json",
 	])
 
 	for attempt in range(retries + 1):
 		var http := HTTPRequest.new()
-		http.timeout = 45.0
+		http.timeout = timeout
 		add_child(http)
 		var err := http.request(API_URL, headers, HTTPClient.METHOD_POST, body)
 		if err != OK:
@@ -96,13 +108,17 @@ func chat(messages: Array, temperature := 0.8, max_tokens := 400, retries := 3, 
 		var raw_body := (r[3] as PackedByteArray).get_string_from_utf8()
 		var data = null if raw_body.is_empty() else JSON.parse_string(raw_body)
 
-		if r[0] == HTTPRequest.RESULT_SUCCESS and code == 200 and data is Dictionary:
+		if r[0] == HTTPRequest.RESULT_SUCCESS and code == 200 and data is Dictionary and not data.has("error"):
 			var text := ""
-			if data.has("choices") and data["choices"].size() > 0:
-				var c = data["choices"][0]["message"].get("content")
-				text = "" if c == null else str(c)
-			if text.strip_edges().is_empty() and attempt < retries:
-				continue  # пустой ответ, пробуем ещё
+			var choices = data.get("choices")
+			if choices is Array and not choices.is_empty() and choices[0] is Dictionary:
+				var message = choices[0].get("message")
+				if message is Dictionary and message.get("content") is String:
+					text = message["content"]
+			if text.strip_edges().is_empty():
+				if attempt < retries:
+					continue
+				return {"ok": false, "text": "", "error": "Gemma вернула пустой ответ"}
 			return {"ok": true, "text": text, "error": ""}
 
 		var retryable: bool = r[0] != HTTPRequest.RESULT_SUCCESS or code in RETRY_CODES
@@ -111,8 +127,17 @@ func chat(messages: Array, temperature := 0.8, max_tokens := 400, retries := 3, 
 			continue
 
 		var msg := "HTTP %d" % code if code != 0 else "нет сети (код %d)" % r[0]
-		if data is Dictionary and data.has("error"):
-			msg += ": " + str(data["error"].get("message", ""))
+		match code:
+			401: msg += " — OpenRouter отклонил API-ключ"
+			402: msg += " — проверь баланс OpenRouter и лимит расходов ключа"
+			429: msg += " — превышен лимит запросов, попробуй позже"
+			0:
+				if r[0] == HTTPRequest.RESULT_TIMEOUT:
+					msg = "OpenRouter не ответил вовремя. Попробуй ещё раз"
+			_:
+				if data is Dictionary and data.get("error") is Dictionary:
+					var detail := str(data["error"].get("message", "")).replace(key, "[скрыто]")
+					msg += " — " + detail.left(220)
 		return {"ok": false, "text": "", "error": msg}
 
 	return {"ok": false, "text": "", "error": "Не удалось получить ответ"}

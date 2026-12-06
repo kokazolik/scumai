@@ -775,21 +775,42 @@ func _show_key_screen(then_play: bool) -> void:
 	var v: VBoxContainer = m[1]
 	v.add_child(_title_row("key", "Ключ ИИ (OpenRouter)", Color("f2a516"), 34))
 	var has := not LLM.api_key.is_empty()
-	var info := _label(("Ключ уже сохранён. Чтобы заменить его, скопируй новый и нажми кнопку.\n" if has else "") +
-		"1. Скопируй ключ OpenRouter (начинается с sk-or-).\n2. Нажми кнопку ниже.\nКлюч хранится только на этом телефоне и не показывается.", 27, C_INK, true)
+	var info := _label(("Ключ уже настроен. Чтобы заменить его, скопируй новый и нажми кнопку.\n" if has else "") +
+		"Скопируй ключ OpenRouter (начинается с sk-or-). Игра сохранит его после пробного ответа Gemma.", 27, C_INK, true)
 	info.custom_minimum_size.x = 580
 	v.add_child(info)
 	var status := _label("", 26, C_RED, true, HORIZONTAL_ALIGNMENT_CENTER)
-	v.add_child(_big_button("Вставить ключ ИИ из буфера", C_GREEN, func():
+	var paste := _big_button("Вставить ключ ИИ из буфера", C_GREEN, Callable(), 130)
+	var back := _big_button("Назад", C_MUTED, func(): m[0].queue_free(), 96)
+	paste.pressed.connect(func():
 		var k := DisplayServer.clipboard_get().strip_edges()
-		if k.begins_with("sk-or-") and k.length() > 20:
-			LLM.save_key(k)
+		status.add_theme_color_override("font_color", C_RED)
+		if not k.begins_with("sk-or-") or k.length() <= 20 or k.contains("\n") or k.contains("\r") or k.contains(" ") or k.contains("\t"):
+			status.text = "В буфере нет ключа OpenRouter. Скопируй ключ sk-or-… и попробуй снова."
+			return
+		paste.disabled = true
+		back.disabled = true
+		status.add_theme_color_override("font_color", C_INK)
+		status.text = "Проверяю подключение к Gemma…"
+		var result: Dictionary = await LLM.check_key(k)
+		paste.disabled = false
+		back.disabled = false
+		status.add_theme_color_override("font_color", C_RED)
+		if not result["ok"]:
+			status.text = str(result["error"])
+			return
+		var save_error := LLM.save_key(k)
+		if save_error != OK:
+			status.text = "Gemma ответила, но сохранить ключ не удалось (%s)." % error_string(save_error)
+			return
+		if DisplayServer.clipboard_get().strip_edges() == k:
 			DisplayServer.clipboard_set("")  # не оставляем ключ в буфере
-			m[0].queue_free()
-			if then_play:
-				_on_menu_play()
-		else:
-			status.text = "В буфере нет ключа. Скопируй ключ sk-or-... и нажми ещё раз.", 130))
+		status.add_theme_color_override("font_color", C_GREEN)
+		status.text = "Gemma ответила. Ключ сохранён."
+		if then_play and not back.pressed.is_connected(_on_menu_play):
+			back.text = "Начать работу"
+			back.pressed.connect(_on_menu_play))
+	v.add_child(paste)
 	v.add_child(status)
 	v.add_child(_title_row("mic", "Ключ голоса (бесплатно)", C_PURPLE, 30))
 	var vinfo := _label(("Ключ голоса сохранён: микрофон в игре слушает сам.\n" if not LLM.voice_key.is_empty() else "") +
@@ -808,7 +829,7 @@ func _show_key_screen(then_play: bool) -> void:
 		else:
 			vstatus.text = "В буфере нет ключа gsk_... Скопируй его и нажми ещё раз.", 110))
 	v.add_child(vstatus)
-	v.add_child(_big_button("Назад", C_MUTED, func(): m[0].queue_free(), 96))
+	v.add_child(back)
 
 
 func _show_last_moments() -> void:
