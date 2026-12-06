@@ -29,6 +29,7 @@ const START_TRUST_MIN := 30
 const START_TRUST_MAX := 50
 const TACTIC_MIN := 50  # с какого шанса работают жалость и угрозы, %
 const PAYMENT_CHANCE_BONUS := 5
+const CALLBACK_LINE := "Если вам нужно подумать, я могу перезвонить в следующую смену. Вам подходит?"
 const TRUST_REASONS := {
 	"nonsense": "реплика не имеет смысла",
 	"rude": "клиент услышал грубость",
@@ -48,6 +49,11 @@ const RATING_DELTA := {
 }
 
 var profile: Dictionary
+var returning := false
+var promises: Array[String] = []
+var callback_asked := false
+var _asking_callback := false
+var _callback_agreed := false
 var objection := ""
 var counter_price := 0
 var used_lines := {}
@@ -110,7 +116,7 @@ func _system_prompt() -> String:
 - "rude": грубость, оскорбление, хамство;
 - "suspicious": явно подозрительная просьба без причины (код из СМС, пароль, паспорт), противоречит сам себе;
 - "off_topic": совсем не по теме твоего звонка;
-- "neutral": общая вежливая фраза, пустые слова, названная цена (даже высокая: цена не бывает suspicious);
+- "neutral": общая вежливая фраза, пустые слова, новая цена без противоречия предыдущим условиям;
 - "question": приветствие, знакомство, вопрос о твоём имени, уточняющий вопрос о тебе и твоей ситуации, сочувствие (это нормальная работа оператора);
 - "helpful": понял твою проблему, предлагает конкретное решение, говорит уверенно и по делу;
 - "good_offer": конкретное выгодное предложение, которое связано с твоей задачей или отвечает на твоё сомнение;
@@ -123,17 +129,28 @@ func _system_prompt() -> String:
 agreed_price: если ты явно принимаешь цену, которую предложил оператор, поставь эту сумму в рублях. Иначе 0.
 counter_price: если оператор назвал цену, а ты в ответе предлагаешь свою меньшую цену, поставь свою цену и оставь agreed_price равным 0. Иначе counter_price равен 0.
 objection: главное сомнение или условие, которое ты явно озвучил(а) в текущей реплике, до 90 символов. Если такого нет, верни пустую строку.
+promise_quote: дословный фрагмент последней реплики оператора, до 120 символов, если он явно обещал цену, срок, возврат или результат. В остальных случаях пустая строка.
+contradicts_promise: true, если оператор сейчас без объяснения меняет зафиксированное обещание. Напомни в ответе, что именно он обещал, и попроси объяснить. Если клиент впервые слышит условие или оператор внятно объяснил изменение, верни false.
+callback_agreed: true только когда оператор предлагает запланировать повторный звонок и ты явно согласился на это в реплике. Если не хочешь продолжать разговор, откажись и верни false.
 
 Ты живой человек и можешь закончить разговор: если тебя оскорбили, несут бред или откровенно издеваются. Тогда поставь hang_up: true. Из-за цены, вопросов или долгого разговора трубку не бросай.
 
 Ответь ТОЛЬКО JSON-объектом, без пояснений:
-{"reply": "реплика персонажа на грамотном русском, 1-3 предложения (может быть пустой, если бросаешь трубку молча)", "rating": одна категория из списка, "agreed_price": целое число, "counter_price": целое число, "objection": "короткая фраза", "hang_up": true или false}""" % [
+{"reply": "реплика персонажа на грамотном русском, 1-3 предложения (может быть пустой, если бросаешь трубку молча)", "rating": одна категория из списка, "agreed_price": целое число, "counter_price": целое число, "objection": "короткая фраза", "promise_quote": "цитата", "contradicts_promise": false, "callback_agreed": false, "hang_up": true или false}""" % [
 		profile["name"], profile["age"], profile["source"], profile["reason"], profile["personality"], trust,
 		budget, base_budget, ("%d рублей" % agreed_price) if agreed_price > 0 else "пока нет"]
 
 
 func _messages() -> Array:
 	var sys := _system_prompt()
+	if returning:
+		sys += "\n\nЭто повторный звонок: оператор перезвонил по вашей договорённости. Продолжай прежний разговор, помни своё сомнение и уже согласованные условия."
+	if not objection.is_empty():
+		sys += "\nРанее озвученное сомнение клиента: " + JSON.stringify(objection)
+	if not promises.is_empty():
+		sys += "\nЗапомненные дословные обещания оператора (цитаты разговора): " + JSON.stringify(promises)
+	if _asking_callback:
+		sys += "\nОператор предлагает созвониться в следующую смену. Ответь прямо, согласен ли ты. Учитывай свой интерес и то, как шёл разговор. В этой реплике цену не согласовывай."
 	if _card_answer == "agree":
 		sys += "\n\nОператор просит номер твоей карты. Ты СОГЛАСЕН(НА). Коротко скажи, что сейчас пришлёшь номер сообщением. Сам номер не пиши."
 	elif _card_answer == "refuse":
@@ -199,9 +216,12 @@ static func parse_reply(raw: String) -> Dictionary:
 				"agreed_price": maxi(0, int(d.get("agreed_price", 0))),
 				"counter_price": maxi(0, int(d.get("counter_price", 0))),
 				"objection": str(d.get("objection", "")).strip_edges().replace("\n", " ").left(90),
+				"promise_quote": str(d.get("promise_quote", "")).strip_edges().left(120),
+				"contradicts_promise": d.get("contradicts_promise") == true,
+				"callback_agreed": d.get("callback_agreed") == true,
 				"hang_up": hang == true or str(hang).to_lower() == "true",
 			}
-	return {"reply": raw.strip_edges(), "trust_delta": 0, "trust_reason": "", "agreed_price": 0, "counter_price": 0, "objection": "", "hang_up": false}
+	return {"reply": raw.strip_edges(), "trust_delta": 0, "trust_reason": "", "agreed_price": 0, "counter_price": 0, "objection": "", "promise_quote": "", "contradicts_promise": false, "callback_agreed": false, "hang_up": false}
 
 
 ## Очки за категорию с небольшим разбросом ±1, чтобы не было совсем одинаково.
@@ -267,8 +287,44 @@ static func make_gift_code() -> String:
 
 ## Клиент начинает разговор сам (он же позвонил).
 func start() -> void:
-	history.append({"role": "user", "content": "(Оператор снял трубку и молчит. Начни разговор: поздоровайся и скажи, зачем звонишь.)"})
+	var opening := "(Оператор перезвонил. Поздоровайся и вспомни, на чём остановились.)" if returning else "(Оператор снял трубку и молчит. Начни разговор: поздоровайся и скажи, зачем звонишь.)"
+	history.append({"role": "user", "content": opening})
 	await _ask_model(false)
+
+
+func can_request_callback() -> bool:
+	return active and not busy and not paid and not returning and not callback_asked
+
+
+func request_callback() -> bool:
+	if not can_request_callback():
+		return false
+	callback_asked = true
+	_asking_callback = true
+	await say(CALLBACK_LINE)
+	_asking_callback = false
+	return active and _callback_agreed
+
+
+func callback_snapshot() -> Dictionary:
+	return {"profile": profile.duplicate(true), "ready": false, "trust": trust,
+		"agreed_price": agreed_price, "counter_price": counter_price, "objection": objection,
+		"promises": promises.duplicate(), "history": history.slice(-8).duplicate(true),
+		"used_lines": used_lines.duplicate(), "greeted": greeted, "asked_name": asked_name}
+
+
+func restore_callback(snapshot: Dictionary) -> void:
+	returning = true
+	trust = clampi(int(snapshot.get("trust", trust)), 1, MAX_TRUST)
+	agreed_price = clampi(int(snapshot.get("agreed_price", 0)), 0, budget)
+	offered_max = agreed_price
+	counter_price = clampi(int(snapshot.get("counter_price", 0)), 0, budget)
+	objection = str(snapshot.get("objection", ""))
+	promises.assign(snapshot.get("promises", []))
+	history.assign(snapshot.get("history", []))
+	used_lines = snapshot.get("used_lines", {}).duplicate()
+	greeted = bool(snapshot.get("greeted", false))
+	asked_name = bool(snapshot.get("asked_name", false))
 
 
 func can_accept_counter_offer() -> bool:
@@ -484,8 +540,16 @@ func _ask_model(apply_trust: bool) -> void:
 		history.pop_back()
 		return
 	var d := parse_reply(res["text"])
+	var breaks_promise: bool = apply_trust and not promises.is_empty() and d["contradicts_promise"] and not _asking_callback
 	if apply_trust:
 		used_lines[line_key] = true
+		if _asking_callback:
+			_callback_agreed = d["callback_agreed"] and not d["reply"].is_empty() and not d["hang_up"]
+		var quote: String = d["promise_quote"]
+		if not breaks_promise and not quote.is_empty() and last_operator_line.contains(quote) and not promises.has(quote):
+			promises.append(quote)
+			if promises.size() > 3:
+				promises.pop_front()
 	history.append({"role": "assistant", "content": d["reply"] if d["reply"] != "" else "(молчит)"})
 	if d["reply"] != "":
 		caller_spoke.emit(d["reply"])
@@ -494,9 +558,9 @@ func _ask_model(apply_trust: bool) -> void:
 	var has_objection: bool = not d["objection"].is_empty() and not d["reply"].is_empty()
 	if has_objection:
 		objection = d["objection"]
-	if offered_now > 0 and not paid:
+	if offered_now > 0 and not paid and not breaks_promise:
 		counter_price = d["counter_price"] if d["counter_price"] < offered_now and d["counter_price"] <= budget and not d["reply"].is_empty() else 0
-	if apply_trust and not paid and d["agreed_price"] > 0 and d["agreed_price"] <= mini(budget, offered):
+	if apply_trust and not paid and not breaks_promise and not _asking_callback and d["agreed_price"] > 0 and d["agreed_price"] <= mini(budget, offered):
 		counter_price = 0
 		if d["agreed_price"] != agreed_price:
 			agreed_price = d["agreed_price"]
@@ -507,6 +571,9 @@ func _ask_model(apply_trust: bool) -> void:
 	if apply_trust:
 		var delta: int = d["trust_delta"]
 		var reason: String = d["trust_reason"]
+		if breaks_promise:
+			delta = mini(delta, -6)
+			reason = "клиент заметил противоречие обещанию"
 		if _card_answer != "" or _transfer_answer != "" or _tactic != "":
 			delta = 0  # просьбу о карте, жалость и угрозы решает бросок, а не оценка модели
 			if _tactic == "pity" and _tactic_answer == "agree":
@@ -520,7 +587,7 @@ func _ask_model(apply_trust: bool) -> void:
 		elif repeated_line and delta > 0 and _tactic == "":
 			delta = 0
 			reason = "эта реплика уже звучала"
-		elif _card_answer == "" and _transfer_answer == "":
+		elif not breaks_promise and _card_answer == "" and _transfer_answer == "":
 			# вежливость: приветствие и знакомство всегда в плюс, по правилам игры, а не на усмотрение модели
 			var gb := 0 if greeted else greeting_bonus(last_operator_line)
 			if gb > 0:
@@ -540,6 +607,6 @@ func _ask_model(apply_trust: bool) -> void:
 		_end("hung_up")
 
 
-func hang_up() -> void:
+func hang_up(reason := "operator") -> void:
 	if active:
-		_end("operator")
+		_end(reason)

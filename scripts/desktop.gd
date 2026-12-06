@@ -4,12 +4,13 @@ extends Control
 ## переписка, поле ввода с микрофоном, кнопки), платёжный терминал,
 ## итоги смены с «прикольными моментами». Весь интерфейс собирается кодом.
 
-const VERSION := "0.24"
+const VERSION := "0.27"
 const OLD_SAVE_PATH := "user://save.cfg"   # сохранение до 0.20, переносится в слот 1
 const SETTINGS_PATH := "user://settings.cfg"
 const SLOTS := 6
-const SAVE_KEYS := ["balance", "deals", "shift", "quota", "shift_earned", "shift_calls", "total_calls", "best_shift", "shift_log", "last_moments", "earned_total", "heat", "raids", "upgrades", "schemes", "pay_methods", "skills", "play_seconds", "finale_shown", "tutorials_seen"]
+const SAVE_KEYS := ["balance", "deals", "shift", "quota", "shift_earned", "shift_calls", "total_calls", "best_shift", "shift_log", "last_moments", "earned_total", "heat", "raids", "upgrades", "schemes", "pay_methods", "skills", "play_seconds", "finale_shown", "tutorials_seen", "callbacks"]
 const SHIFT_CALLS := 8       # звонков в смене
+const MAX_CALLBACKS := 4
 const FIRST_QUOTA := 15000   # план первой смены, ₽
 const QUOTA_GROWTH := 1.08    # на сколько растёт план каждую выполненную смену
 const INPUT_MIN_H := 96
@@ -42,6 +43,7 @@ var total_calls := 0
 var best_shift := 0
 var shift_log: Array = []      # все разговоры текущей смены
 var last_moments: Array = []   # «прикольные моменты» прошлой смены
+var callbacks: Array[Dictionary] = []
 var earned_total := 0          # всё заработанное за игру, от него зависит ранг
 var heat := 0                  # внимание полиции 0..100
 var raids := 0
@@ -203,7 +205,10 @@ func _load() -> void:
 		return
 	for k in SAVE_KEYS:
 		if c.has_section_key("game", k):
-			set(k, c.get_value("game", k))
+			if k == "callbacks":
+				callbacks.assign(c.get_value("game", k))
+			else:
+				set(k, c.get_value("game", k))
 	if not "ads" in schemes:  # сохранения до 0.18: первой схемы «Объявления» тогда не было
 		schemes.insert(0, "ads")
 	if "repair" in schemes:  # «Ремонт на дому» влился в «Объявления», вместо него «Квартира посуточно»
@@ -221,6 +226,7 @@ func _reset_progress() -> void:
 	balance = 0; deals = 0; shift = 1; quota = FIRST_QUOTA
 	shift_earned = 0; shift_calls = 0; total_calls = 0; best_shift = 0
 	shift_log = []; last_moments = []
+	callbacks.clear()
 	earned_total = 0; heat = 0; raids = 0; upgrades = {}; schemes = ["ads"]; pay_methods = ["card", "phone"]
 	skills = {}; play_seconds = 0.0; finale_shown = false; tutorials_seen = []
 	next_profile = {}
@@ -1356,7 +1362,12 @@ func _clear_chat() -> void:
 		c.queue_free()
 
 
-func _next_call() -> void:
+func _next_call(callback_index := -1, choose_callback := true) -> void:
+	if waiting_caller:
+		return
+	if shift_calls < _calls_max() and choose_callback and callbacks.any(func(entry): return entry["ready"]):
+		_show_next_call_choice()
+		return
 	if recorder.recording:
 		recorder.stop()
 	_drop_session()
@@ -1364,9 +1375,8 @@ func _next_call() -> void:
 	if shift_calls >= _calls_max():
 		_show_shift_result()
 		return
-	if waiting_caller:
-		return
-	if next_profile.is_empty():
+	var callback: Dictionary = callbacks[callback_index] if callback_index >= 0 else {}
+	if callback.is_empty() and next_profile.is_empty():
 		# всех клиентов придумывает нейронка: если заготовки нет, ждём её
 		waiting_caller = true
 		session = null
@@ -1394,8 +1404,13 @@ func _next_call() -> void:
 			return
 	shift_calls += 1
 	total_calls += 1
-	var p: Dictionary = next_profile
-	next_profile = {}
+	var p: Dictionary
+	if callback.is_empty():
+		p = next_profile
+		next_profile = {}
+	else:
+		p = callback["profile"]
+		callbacks.remove_at(callback_index)
 	used_names.append(p["name"])
 	_prefetch_caller()
 	dictated_card = ""
@@ -1405,9 +1420,13 @@ func _next_call() -> void:
 	cur_scheme = Upgrades.scheme(str(p.get("scheme", "ads")))
 	_apply_upgrades(session)
 	session.set_methods(pay_methods)
+	if not callback.is_empty():
+		session.restore_callback(callback)
 	dictated_gift = ""
 	pinned_gift_btn.hide()
 	call_rec = {"name": p["name"], "age": p["age"], "outcome": "звонок прервался", "money": 0, "lines": [], "trust_events": []}
+	if session.agreed_price > 0:
+		call_rec["agreed_price"] = session.agreed_price
 	shift_log.append(call_rec)
 	session.caller_spoke.connect(func(t):
 		_log_line(p["name"], t)
@@ -1428,16 +1447,39 @@ func _next_call() -> void:
 	_clear_chat()
 	caller_name.text = "%s, %d" % [p["name"], p["age"]]
 	caller_info.text = ("Схема «%s» · " % cur_scheme["name"] if schemes.size() > 1 else "") + "Узнал(а) о нас: " + p["source"]
+	if session.returning:
+		caller_info.text = "Повторный звонок · " + p["reason"]
 	if Upgrades.level(upgrades, "base") > 0:
 		caller_info.text += "\nБаза: на карте около %s, всего до %s. %s" % [_rub(session.base_budget), _rub(session.budget), p["personality"]]
 	_set_avatar(p["name"])
 	_add_ringing()
+	if session.returning:
+		_add_note("Клиент помнит прошлый разговор. Подробности в «Условиях».", C_PURPLE)
 	_maybe_tutorial("s_" + cur_scheme["id"], Tutorials.SCHEMES.get(cur_scheme["id"], []))
 	_on_trust(session.trust, 0)
 	_update_balance()
 	_save()
 	_set_controls()
 	session.start()
+
+
+func _show_next_call_choice() -> void:
+	var m := _modal()
+	var v: VBoxContainer = m[1]
+	v.add_child(_title_row("ring_call", "Кому позвонить?", C_PURPLE, 34))
+	v.add_child(_label("Перезвон занимает один звонок смены.", 24, C_MUTED, true))
+	for i in callbacks.size():
+		var entry := callbacks[i]
+		if not entry["ready"]:
+			continue
+		var name: String = entry["profile"]["name"]
+		v.add_child(_big_button("Перезвонить · " + name, C_PURPLE, func():
+			m[0].queue_free()
+			_next_call(i, false), 82))
+	v.add_child(_big_button("Принять новый звонок", C_GREEN, func():
+		m[0].queue_free()
+		_next_call(-1, false), 88))
+	v.add_child(_big_button("Назад", C_MUTED, func(): m[0].queue_free(), 80))
 
 
 func _calls_max() -> int:
@@ -1610,6 +1652,7 @@ func _switch_slot(n: int) -> void:
 	balance = 0; deals = 0; shift = 1; quota = FIRST_QUOTA
 	shift_earned = 0; shift_calls = 0; total_calls = 0; best_shift = 0
 	shift_log = []; last_moments = []
+	callbacks.clear()
 	earned_total = 0; heat = 0; raids = 0; upgrades = {}; schemes = ["ads"]; pay_methods = ["card", "phone"]
 	skills = {}; play_seconds = 0.0; finale_shown = false; tutorials_seen = []
 	_load()
@@ -2189,7 +2232,8 @@ func _show_call_terms() -> void:
 	v.add_child(_title_row("book", "Условия звонка", C_PURPLE, 34))
 	var concern := current.objection if current.objection != "" else "Клиент пока не озвучил главное условие."
 	var price := _rub(current.agreed_price) if current.agreed_price > 0 else "ещё не согласована"
-	var info := _label("Что важно клиенту\n%s\n\nСогласованная цена · %s" % [concern, price], 27, C_INK, true)
+	var memory := "\n\nЧто вы обещали\n• " + "\n• ".join(current.promises) if not current.promises.is_empty() else ""
+	var info := _label("Что важно клиенту\n%s\n\nСогласованная цена · %s%s" % [concern, price, memory], 26, C_INK, true)
 	info.custom_minimum_size.x = 580
 	v.add_child(info)
 	if current.can_accept_counter_offer():
@@ -2205,7 +2249,22 @@ func _show_call_terms() -> void:
 		m[0].queue_free()
 		if session == current:
 			_say("Что для вас важнее всего, чтобы принять решение?"), 94))
+	if current.can_request_callback() and not call_paid and callbacks.size() < MAX_CALLBACKS:
+		v.add_child(_big_button("Предложить перезвон", C_PURPLE, func():
+			m[0].queue_free()
+			_offer_callback(current), 94))
 	v.add_child(_big_button("Назад", C_MUTED, func(): m[0].queue_free(), 86))
+
+
+func _offer_callback(current: CallSession) -> void:
+	if current != session or not current.can_request_callback() or call_paid or callbacks.size() >= MAX_CALLBACKS:
+		return
+	_log_line("Вы", CallSession.CALLBACK_LINE)
+	_add_bubble("Вы", CallSession.CALLBACK_LINE, true)
+	var agreed := await current.request_callback()
+	if agreed and session == current and not call_paid:
+		callbacks.append(current.callback_snapshot())
+		current.hang_up("callback")
 
 
 func _on_hang_up() -> void:
@@ -2269,8 +2328,9 @@ func _on_trust(value: int, delta: int, reason := "") -> void:
 
 
 func _on_call_ended(reason: String) -> void:
-	var msg := {"hung_up": "Клиент бросил трубку.", "operator": "Вы положили трубку.", "card_given": "Звонок завершён."}
-	var log_msg := {"hung_up": "клиент бросил трубку", "operator": "оператор положил трубку"}
+	var msg := {"hung_up": "Клиент бросил трубку.", "operator": "Вы положили трубку.", "card_given": "Звонок завершён.",
+		"callback": "Перезвон запланирован. Клиент появится в списке со следующей смены."}
+	var log_msg := {"hung_up": "клиент бросил трубку", "operator": "оператор положил трубку", "callback": "договорились о перезвоне"}
 	_finish_record(log_msg.get(reason, "звонок завершён"))
 	if not call_paid:
 		heat = maxi(0, heat - 3)  # пустой звонок: полиция понемногу забывает о нас
@@ -2331,6 +2391,11 @@ func _show_shift_result() -> void:
 	v.add_child(info)
 	var log_copy := shift_log.duplicate(true)
 	last_moments = ShiftRecap.review(log_copy, shift_earned, quota)
+	for entry in callbacks:
+		entry["ready"] = true
+	if not callbacks.is_empty():
+		last_moments.append({"title": "Повторные звонки", "quote": "",
+			"comment": "В списке на следующую смену · %d." % callbacks.size()})
 	var report := _moments_scroll(last_moments, 362)
 	v.add_child(report)
 	heat = maxi(0, heat - 20)
@@ -2344,6 +2409,7 @@ func _show_shift_result() -> void:
 	shift_log = []
 	_save()
 	_update_balance()
+	_set_controls()
 	v.add_child(_big_button("Начать смену %d" % done_shift, C_GREEN if ok else C_ACCENT, func():
 		dim.queue_free()
 		_clear_chat()
