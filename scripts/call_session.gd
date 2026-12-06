@@ -8,7 +8,8 @@ extends RefCounted
 ## и может в любой момент бросить трубку (hang_up).
 
 signal caller_spoke(text: String)
-signal trust_changed(value: int, delta: int)
+signal trust_changed(value: int, delta: int, reason: String)
+signal terms_changed
 signal thinking(is_thinking: bool)
 signal call_ended(reason: String)  # "hung_up" | "card_given" | "operator"
 signal card_dictated(card: String)
@@ -27,7 +28,18 @@ const REFUSE_PENALTY := 0  # отказ не злит клиента, зато �
 const START_TRUST_MIN := 30
 const START_TRUST_MAX := 50
 const TACTIC_MIN := 50  # с какого шанса работают жалость и угрозы, %
-const BASE_GULLIBLE := 15  # клиенты в целом доверчивы: прибавка к шансу карты и перевода, %
+const PAYMENT_CHANCE_BONUS := 5
+const TRUST_REASONS := {
+	"nonsense": "реплика не имеет смысла",
+	"rude": "клиент услышал грубость",
+	"suspicious": "просьба или обещание вызвали подозрение",
+	"off_topic": "разговор ушёл от задачи клиента",
+	"neutral": "обычная вежливая реплика",
+	"question": "вопрос помог разобраться в ситуации",
+	"helpful": "вы предложили конкретное решение",
+	"good_offer": "предложение отвечает запросу клиента",
+	"perfect": "вы учли главное условие клиента",
+}
 ## Сколько доверия даёт каждая категория реплики. Модель только выбирает категорию,
 ## очки считает игра, поэтому одинаковые реплики оцениваются одинаково.
 const RATING_DELTA := {
@@ -36,6 +48,11 @@ const RATING_DELTA := {
 }
 
 var profile: Dictionary
+var objection := ""
+var counter_price := 0
+var used_lines := {}
+var repeated_line := false
+var line_key := ""
 var trust: int
 var card_number: String
 var history: Array = []  # сообщения для модели: user = оператор, assistant = клиент
@@ -59,7 +76,6 @@ var threatened := false   # клиента шантажировали: жара 
 var operator_lines := 0
 var _tactic := ""         # "pity" | "threat" на текущем ходу
 var _tactic_answer := ""  # "agree" | "refuse" | "early"
-var pity := 0             # после каждого отказа следующая просьба удаётся легче
 var greeted := false      # бонус за приветствие даётся один раз за звонок
 var asked_name := false   # и за вопрос «как к вам обращаться» тоже
 var _transfer_answer := ""  # "agree" | "refuse" | "no_price" | ""  # "agree" | "refuse" | "" на текущий ход
@@ -86,7 +102,8 @@ func _system_prompt() -> String:
 - Когда оператор здоровается, представляется или спрашивает, как к тебе обращаться, просто назови своё имя (как удобно, чтобы к тебе обращались) и продолжай разговор. Никаких колкостей, сарказма и замечаний вроде «сразу к делу», «вы в имена играете», «анкеты заполнять?».
 - Уточняющие вопросы оператора (марка машины, размер ковра, адрес, что случилось) — это нормально, отвечай охотно и по делу.
 - Ты знаешь обычные цены: чистка ковра около 1 000 ₽ за кв. м, выезд мастера 1 500-5 000 ₽, ремонт техники от 2 000 ₽. Нормальная цена тебя не возмущает. Если дорого, спокойно торгуйся или честно скажи, сколько можешь заплатить («могу только столько-то»).
-- Предоплата, бронь, задаток, оплата вызова заранее — для тебя обычное дело, ты так уже делал(а). Не настаивай на оплате на месте и наличными. Если сумма тебе по карману, соглашайся на предоплату картой или переводом, максимум уточни один раз, за что она.
+- У тебя есть своё условие согласия из описания характера. Спроси о нём, когда это уместно, и учитывай ответы оператора из предыдущих реплик. Вежливость помогает разговору, но не закрывает сомнения сама по себе.
+- Соглашайся на цену, когда понимаешь, что получишь, на каких условиях и почему это подходит именно тебе. Перебивка, повтор того же обещания и давление сомнений не снимают. Можешь предложить встречную цену или сказать, что подумаешь.
 
 Оцени последнюю реплику оператора, выбрав ОДНУ категорию rating:
 - "nonsense": бессмыслица, набор звуков, детский лепет, издевательство;
@@ -96,19 +113,21 @@ func _system_prompt() -> String:
 - "neutral": общая вежливая фраза, пустые слова, названная цена (даже высокая: цена не бывает suspicious);
 - "question": приветствие, знакомство, вопрос о твоём имени, уточняющий вопрос о тебе и твоей ситуации, сочувствие (это нормальная работа оператора);
 - "helpful": понял твою проблему, предлагает конкретное решение, говорит уверенно и по делу;
-- "good_offer": выгодное предложение: скидка, бонус, гарантия, бесплатно, быстро, большая выгода для тебя;
+- "good_offer": конкретное выгодное предложение, которое связано с твоей задачей или отвечает на твоё сомнение;
 - "perfect": отлично попал в твой характер и интересы, именно то, что ты хотел(а) услышать.
 Оценивай только саму последнюю реплику, а не прошлые. Учитывай свой характер: на что ты ведёшься, то для тебя good_offer или perfect. Не выбирай плохую категорию только потому, что вопрос ещё не решён. Твоё низкое доверие влияет на тон ответа, но не на rating.
 Никогда сам не называй номер карты.
 
 Деньги: всего ты можешь отдать примерно %d рублей (вместе со сбережениями), больше никак. Из них на карте около %d. Суммы до половины всего тебя не пугают, дороже ты торгуешься или сомневаешься.
 Сейчас договорённая сумма: %s.
-agreed_price: если в этой реплике оператор назвал цену и ты на неё СОГЛАСЕН(НА), поставь эту сумму в рублях. Если согласен(на) на меньшую, поставь её. Иначе 0.
+agreed_price: если ты явно принимаешь цену, которую предложил оператор, поставь эту сумму в рублях. Иначе 0.
+counter_price: если оператор назвал цену, а ты в ответе предлагаешь свою меньшую цену, поставь свою цену и оставь agreed_price равным 0. Иначе counter_price равен 0.
+objection: главное сомнение или условие, которое ты явно озвучил(а) в текущей реплике, до 90 символов. Если такого нет, верни пустую строку.
 
 Ты живой человек и можешь закончить разговор: если тебя оскорбили, несут бред или откровенно издеваются. Тогда поставь hang_up: true. Из-за цены, вопросов или долгого разговора трубку не бросай.
 
 Ответь ТОЛЬКО JSON-объектом, без пояснений:
-{"reply": "реплика персонажа на грамотном русском, 1-3 предложения (может быть пустой, если бросаешь трубку молча)", "rating": одна категория из списка, "agreed_price": целое число, "hang_up": true или false}""" % [
+{"reply": "реплика персонажа на грамотном русском, 1-3 предложения (может быть пустой, если бросаешь трубку молча)", "rating": одна категория из списка, "agreed_price": целое число, "counter_price": целое число, "objection": "короткая фраза", "hang_up": true или false}""" % [
 		profile["name"], profile["age"], profile["source"], profile["reason"], profile["personality"], trust,
 		budget, base_budget, ("%d рублей" % agreed_price) if agreed_price > 0 else "пока нет"]
 
@@ -119,6 +138,8 @@ func _messages() -> Array:
 		sys += "\n\nОператор просит номер твоей карты. Ты СОГЛАСЕН(НА). Коротко скажи, что сейчас пришлёшь номер сообщением. Сам номер не пиши."
 	elif _card_answer == "refuse":
 		sys += "\n\nОператор просит номер твоей карты. Сейчас ты пока не готов(а) его назвать: мягко объясни, что тебя смущает, и намекни, что могло бы тебя убедить (гарантия, скидка, подробности)."
+	elif _card_answer == "no_price":
+		sys += "\n\nОператор просит номер карты, а цена ещё не согласована. Откажись сообщать номер и спроси, за что и сколько предлагают заплатить."
 	var pm := Upgrades.method(_pay_method)
 	if _transfer_answer == "poor":
 		sys += "\n\nОператор просит оплатить %d рублей способом «%s». У тебя нет таких денег для этого способа (доступно около %d рублей). Скажи, что столько у тебя нет." % [agreed_price, pm["name"], cap_for(_pay_method)]
@@ -147,10 +168,10 @@ func _messages() -> Array:
 	return [{"role": "system", "content": sys}] + history
 
 
-func _set_trust(delta: int) -> void:
+func _set_trust(delta: int, reason := "") -> void:
 	var old := trust
 	trust = clampi(trust + delta, 0, MAX_TRUST)
-	trust_changed.emit(trust, trust - old)
+	trust_changed.emit(trust, trust - old, reason)
 	if trust <= 0 and active:
 		_end("hung_up")  # доверие кончилось: клиент молча кладёт трубку
 
@@ -170,13 +191,17 @@ static func parse_reply(raw: String) -> Dictionary:
 		var d = JSON.parse_string(raw.substr(a, b - a + 1))
 		if d is Dictionary and d.has("reply"):
 			var hang = d.get("hang_up", false)
+			var rating := str(d.get("rating", "")).strip_edges().to_lower()
 			return {
 				"reply": str(d["reply"]).strip_edges(),
-				"trust_delta": rating_delta(str(d.get("rating", "")), d.get("trust_delta", 0)),
+				"trust_delta": rating_delta(rating, d.get("trust_delta", 0)),
+				"trust_reason": TRUST_REASONS.get(rating, "реакция клиента на реплику"),
 				"agreed_price": maxi(0, int(d.get("agreed_price", 0))),
+				"counter_price": maxi(0, int(d.get("counter_price", 0))),
+				"objection": str(d.get("objection", "")).strip_edges().replace("\n", " ").left(90),
 				"hang_up": hang == true or str(hang).to_lower() == "true",
 			}
-	return {"reply": raw.strip_edges(), "trust_delta": 0, "agreed_price": 0, "hang_up": false}
+	return {"reply": raw.strip_edges(), "trust_delta": 0, "trust_reason": "", "agreed_price": 0, "counter_price": 0, "objection": "", "hang_up": false}
 
 
 ## Очки за категорию с небольшим разбросом ±1, чтобы не было совсем одинаково.
@@ -204,7 +229,7 @@ func set_methods(owned: Array) -> void:
 
 ## Шанс, что клиент согласится отдать карту или перевести (без учёта способа оплаты), %.
 func chance() -> int:
-	return clampi(trust + roll_bonus + BASE_GULLIBLE + pity, 0, 99)
+	return clampi(trust + roll_bonus + PAYMENT_CHANCE_BONUS, 0, 99)
 
 
 func cap_for(id: String) -> int:
@@ -212,11 +237,12 @@ func cap_for(id: String) -> int:
 
 
 func _roll(id: String) -> String:
+	if agreed_price <= 0:
+		return "no_price"
 	if agreed_price > cap_for(id):
 		return "poor"
 	if randi() % 100 < chance() + int(Upgrades.method(id)["chance"]):
 		return "agree"
-	pity += 15
 	return "refuse"
 
 
@@ -245,12 +271,32 @@ func start() -> void:
 	await _ask_model(false)
 
 
+func can_accept_counter_offer() -> bool:
+	return active and not busy and not paid and counter_price > 0
+
+
+func accept_counter_offer(line: String) -> void:
+	if not can_accept_counter_offer():
+		return
+	agreed_price = counter_price
+	counter_price = 0
+	operator_lines += 1
+	history.append({"role": "user", "content": "Оператор: " + line})
+	var reply := "Договорились, %d рублей." % agreed_price
+	history.append({"role": "assistant", "content": reply})
+	caller_spoke.emit(reply)
+	price_agreed.emit(agreed_price)
+	terms_changed.emit()
+
+
 ## Реплика игрока.
 func say(text: String) -> void:
 	if not active or busy or text.strip_edges().is_empty():
 		return
 	history.append({"role": "user", "content": "Оператор: " + text})
 	last_operator_line = text
+	line_key = " ".join(text.to_lower().split(" ", false)).strip_edges().rstrip(".!?…")
+	repeated_line = used_lines.has(line_key)
 	if not has_corp_phone(text):
 		offered_max = maxi(offered_max, mentioned_price(text))
 	_card_answer = ""
@@ -438,26 +484,42 @@ func _ask_model(apply_trust: bool) -> void:
 		history.pop_back()
 		return
 	var d := parse_reply(res["text"])
+	if apply_trust:
+		used_lines[line_key] = true
 	history.append({"role": "assistant", "content": d["reply"] if d["reply"] != "" else "(молчит)"})
 	if d["reply"] != "":
 		caller_spoke.emit(d["reply"])
-	var offered := maxi(mentioned_price(last_operator_line), offered_max)
-	if apply_trust and d["agreed_price"] > 0 and d["agreed_price"] <= mini(budget, offered) and d["agreed_price"] != agreed_price:
-		agreed_price = d["agreed_price"]
-		price_agreed.emit(agreed_price)
-	if apply_trust and d["hang_up"] and _card_answer != "agree" and _transfer_answer != "agree" and _tactic_answer != "agree":
-		_end("hung_up")
-		return
+	var offered_now := mentioned_price(last_operator_line) if apply_trust and not has_corp_phone(last_operator_line) else 0
+	var offered := maxi(offered_now, offered_max)
+	var has_objection: bool = not d["objection"].is_empty() and not d["reply"].is_empty()
+	if has_objection:
+		objection = d["objection"]
+	if offered_now > 0 and not paid:
+		counter_price = d["counter_price"] if d["counter_price"] < offered_now and d["counter_price"] <= budget and not d["reply"].is_empty() else 0
+	if apply_trust and not paid and d["agreed_price"] > 0 and d["agreed_price"] <= mini(budget, offered):
+		counter_price = 0
+		if d["agreed_price"] != agreed_price:
+			agreed_price = d["agreed_price"]
+			price_agreed.emit(agreed_price)
+		terms_changed.emit()
+	if has_objection or offered_now > 0:
+		terms_changed.emit()
 	if apply_trust:
 		var delta: int = d["trust_delta"]
+		var reason: String = d["trust_reason"]
 		if _card_answer != "" or _transfer_answer != "" or _tactic != "":
 			delta = 0  # просьбу о карте, жалость и угрозы решает бросок, а не оценка модели
 			if _tactic == "pity" and _tactic_answer == "agree":
 				delta = 5
+				reason = "клиент посочувствовал"
 		if delta < 0:
 			delta = mini(-1, int(round(delta * neg_mult)))
 		if is_gibberish(last_operator_line) and delta > -10:
 			delta = -10  # «бе-бе-бе» никогда не вызывает доверия
+			reason = "реплика не имеет смысла"
+		elif repeated_line and delta > 0 and _tactic == "":
+			delta = 0
+			reason = "эта реплика уже звучала"
 		elif _card_answer == "" and _transfer_answer == "":
 			# вежливость: приветствие и знакомство всегда в плюс, по правилам игры, а не на усмотрение модели
 			var gb := 0 if greeted else greeting_bonus(last_operator_line)
@@ -465,11 +527,17 @@ func _ask_model(apply_trust: bool) -> void:
 				greeted = true
 				if asks_client_name(last_operator_line):
 					asked_name = true
-				delta = maxi(delta, gb)
+				if gb >= delta:
+					delta = gb
+					reason = "вежливое знакомство"
 			elif not asked_name and asks_client_name(last_operator_line):
 				asked_name = true
-				delta = maxi(delta, 6)
-		_set_trust(delta)
+				if delta <= 6:
+					delta = 6
+					reason = "спросили, как обращаться к клиенту"
+		_set_trust(delta, reason if delta != 0 or repeated_line else "")
+	if active and apply_trust and d["hang_up"] and _card_answer != "agree" and _transfer_answer != "agree" and _tactic_answer != "agree":
+		_end("hung_up")
 
 
 func hang_up() -> void:

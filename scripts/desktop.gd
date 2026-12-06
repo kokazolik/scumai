@@ -88,6 +88,7 @@ var trust_bar: ProgressBar
 var trust_fill: StyleBoxFlat
 var trust_label: Label
 var pinned_card_btn: Button
+var terms_btn: Button
 var chat_scroll: ScrollContainer
 var chat_list: VBoxContainer
 var status_label: Label
@@ -1023,6 +1024,8 @@ func _build_caller_card() -> Control:
 		_add_note("Код подарочной карты скопирован. Вставьте его в терминале.", C_BLUE), "gift")
 	pinned_gift_btn.hide()
 	chips.add_child(pinned_gift_btn)
+	terms_btn = _chip_button("Условия", C_PURPLE, _show_call_terms, "book")
+	chips.add_child(terms_btn)
 	v.add_child(chips)
 	return card
 
@@ -1404,12 +1407,13 @@ func _next_call() -> void:
 	session.set_methods(pay_methods)
 	dictated_gift = ""
 	pinned_gift_btn.hide()
-	call_rec = {"name": p["name"], "age": p["age"], "outcome": "звонок прервался", "money": 0, "lines": []}
+	call_rec = {"name": p["name"], "age": p["age"], "outcome": "звонок прервался", "money": 0, "lines": [], "trust_events": []}
 	shift_log.append(call_rec)
 	session.caller_spoke.connect(func(t):
 		_log_line(p["name"], t)
 		_add_bubble(p["name"], t, false))
 	session.trust_changed.connect(_on_trust)
+	session.terms_changed.connect(_set_controls)
 	session.tactic_used.connect(_on_tactic)
 	session.thinking.connect(_on_thinking)
 	session.call_ended.connect(_on_call_ended)
@@ -1418,6 +1422,7 @@ func _next_call() -> void:
 	session.gift_dictated.connect(_on_gift_dictated)
 	session.method_locked.connect(func(n): _add_note("Способ «%s» ещё не куплен. Его можно открыть в магазине." % n, C_MUTED))
 	session.price_agreed.connect(func(rub):
+		call_rec["agreed_price"] = rub
 		_log_line(p["name"], "(соглашается заплатить %s)" % _rub(rub))
 		_add_note("Клиент согласен заплатить " + _rub(rub), C_GREEN, true))
 	_clear_chat()
@@ -2032,6 +2037,9 @@ func _set_controls() -> void:
 	send_btn.disabled = not talking
 	mic_btn.disabled = not (talking or recorder.recording)
 	hang_btn.disabled = not live
+	terms_btn.visible = live
+	terms_btn.disabled = not talking
+	terms_btn.text = "Условия · %s" % _rub(session.counter_price) if live and session.can_accept_counter_offer() else "Условия"
 	next_btn.disabled = waiting_caller
 	terminal_btn.text = "Терминал •" if (dictated_card != "" or dictated_gift != "") else "Терминал"
 	var last := shift_calls >= _calls_max()
@@ -2172,6 +2180,34 @@ func _on_send() -> void:
 	_say(t)
 
 
+func _show_call_terms() -> void:
+	if session == null or not session.active or session.busy:
+		return
+	var current := session
+	var m := _modal()
+	var v: VBoxContainer = m[1]
+	v.add_child(_title_row("book", "Условия звонка", C_PURPLE, 34))
+	var concern := current.objection if current.objection != "" else "Клиент пока не озвучил главное условие."
+	var price := _rub(current.agreed_price) if current.agreed_price > 0 else "ещё не согласована"
+	var info := _label("Что важно клиенту\n%s\n\nСогласованная цена · %s" % [concern, price], 27, C_INK, true)
+	info.custom_minimum_size.x = 580
+	v.add_child(info)
+	if current.can_accept_counter_offer():
+		var offer := current.counter_price
+		v.add_child(_big_button("Принять цену · " + _rub(offer), C_GREEN, func():
+			m[0].queue_free()
+			if session == current and current.can_accept_counter_offer() and current.counter_price == offer:
+				var line := "Хорошо, принимаю вашу цену — %d рублей." % offer
+				_log_line("Вы", line)
+				_add_bubble("Вы", line, true)
+				current.accept_counter_offer(line), 94))
+	v.add_child(_big_button("Уточнить условие", C_BLUE, func():
+		m[0].queue_free()
+		if session == current:
+			_say("Что для вас важнее всего, чтобы принять решение?"), 94))
+	v.add_child(_big_button("Назад", C_MUTED, func(): m[0].queue_free(), 86))
+
+
 func _on_hang_up() -> void:
 	if session:
 		session.hang_up()
@@ -2212,7 +2248,7 @@ func _on_tactic(kind: String, result: String) -> void:
 		_update_balance()
 
 
-func _on_trust(value: int, delta: int) -> void:
+func _on_trust(value: int, delta: int, reason := "") -> void:
 	if session:
 		value = session.chance()  # на полоске шанс отдать деньги: доверие плюс доверчивость и улучшения
 		if value >= CallSession.TACTIC_MIN and session.operator_lines >= 2 and not session.tactic_hint and not session.paid and session.active:
@@ -2223,9 +2259,13 @@ func _on_trust(value: int, delta: int) -> void:
 	trust_fill.bg_color = col
 	if delta == 0:
 		trust_bar.value = value
+		if reason != "":
+			_add_note("Доверие без изменений · " + reason, C_MUTED)
 	else:
 		create_tween().tween_property(trust_bar, "value", float(value), 0.35).set_trans(Tween.TRANS_CUBIC)
-		_add_note("доверие %+d" % delta, C_GREEN if delta > 0 else C_RED)
+		_add_note("Доверие %+d · %s" % [delta, reason], C_GREEN if delta > 0 else C_RED)
+		if session and call_rec.has("trust_events"):
+			call_rec["trust_events"].append({"delta": delta, "reason": reason, "line": session.last_operator_line.left(180)})
 
 
 func _on_call_ended(reason: String) -> void:
@@ -2289,16 +2329,10 @@ func _show_shift_result() -> void:
 		("\nСтарые схемы принесли ещё %s на счёт." % _rub(passive) if passive > 0 else ""), 27, C_INK, true, HORIZONTAL_ALIGNMENT_CENTER)
 	info.custom_minimum_size.x = 580
 	v.add_child(info)
-	v.add_child(_title_row("star", "Лучшие моменты смены", C_PURPLE, 30))
-	var holder := VBoxContainer.new()
-	v.add_child(holder)
-	var wait := _label("Вспоминаем смену…", 26, C_MUTED, true)
-	holder.add_child(wait)
-	var dots := create_tween().set_loops()
-	dots.tween_property(wait, "modulate:a", 0.35, 0.5)
-	dots.tween_property(wait, "modulate:a", 1.0, 0.5)
-
 	var log_copy := shift_log.duplicate(true)
+	last_moments = ShiftRecap.review(log_copy, shift_earned, quota)
+	var report := _moments_scroll(last_moments, 362)
+	v.add_child(report)
 	heat = maxi(0, heat - 20)
 	# Сразу закрываем смену в сохранении, чтобы итог не потерялся при выходе.
 	if ok:
@@ -2321,24 +2355,12 @@ func _show_shift_result() -> void:
 		_show_menu(), 90))
 
 	var moments: Array = await ShiftRecap.find_moments(log_copy)
-	if not is_instance_valid(holder):
-		if not moments.is_empty():
-			last_moments = moments
-			_save()
+	if not is_instance_valid(report) or report.is_queued_for_deletion() or dim.is_queued_for_deletion() or moments.is_empty():
 		return
-	dots.kill()
-	wait.modulate.a = 1.0
-	if moments.is_empty():
-		wait.text = "В этой смене ничего смешного не нашлось. Попробуйте говорить с клиентами побольше." if log_copy.size() > 0 else "Смена была пустой."
-		return
-	last_moments = moments
+	for moment in moments.slice(0, 2):
+		last_moments.append(moment)
+		report.get_child(0).add_child(_moment_card(moment))
 	_save()
-	wait.queue_free()
-	var h := mini(600, 190 * moments.size())
-	var sc := _moments_scroll(moments, h)
-	holder.add_child(sc)
-	for card in sc.get_child(0).get_children():
-		_pop_in(card)
 
 
 # ---------- голос ----------

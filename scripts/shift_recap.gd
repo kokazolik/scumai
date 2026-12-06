@@ -6,6 +6,50 @@ class_name ShiftRecap
 const MAX_CHARS := 9000  # сколько текста смены отдаём модели
 
 
+static func review(log: Array, earned: int, quota: int) -> Array:
+	var best := {}
+	var missed := {}
+	var unpaid := {}
+	var best_deal := {}
+	var paid_calls := 0
+	for call: Dictionary in log:
+		var paid := int(call.get("money", 0))
+		if paid > 0:
+			paid_calls += 1
+			if paid > int(best_deal.get("money", 0)):
+				best_deal = call
+		elif int(call.get("agreed_price", 0)) > int(unpaid.get("agreed_price", 0)):
+			unpaid = call
+		for event: Dictionary in call.get("trust_events", []):
+			var delta := int(event.get("delta", 0))
+			if delta > int(best.get("delta", 0)):
+				best = event
+			if delta < int(missed.get("delta", 0)) and paid == 0:
+				missed = event
+	var cards: Array = []
+	if not best.is_empty():
+		cards.append({"title": "Лучшая реплика", "quote": best["line"],
+			"comment": "+%d доверия · %s." % [best["delta"], best["reason"]]})
+	elif not best_deal.is_empty():
+		cards.append({"title": "Лучшая сделка", "quote": "",
+			"comment": "%s · получено %d ₽." % [best_deal["name"], best_deal["money"]]})
+	if not unpaid.is_empty():
+		cards.append({"title": "Упущенная сделка", "quote": "",
+			"comment": "%s согласился на %d ₽, но звонок закончился без оплаты." % [unpaid["name"], unpaid["agreed_price"]]})
+	elif not missed.is_empty():
+		cards.append({"title": "Упущенная возможность", "quote": missed["line"],
+			"comment": "%d доверия · %s." % [missed["delta"], missed["reason"]]})
+	var result := "Звонков с оплатой · %d из %d." % [paid_calls, log.size()]
+	if earned < quota:
+		result += " До плана не хватило %d ₽." % (quota - earned)
+	elif earned > quota:
+		result += " План превышен на %d ₽." % (earned - quota)
+	if not best_deal.is_empty():
+		result += " Самая крупная сделка принесла %d ₽." % best_deal["money"]
+	cards.append({"title": "Результат смены", "quote": "", "comment": result})
+	return cards
+
+
 static func transcript(log: Array) -> String:
 	var parts := []
 	for i in log.size():
